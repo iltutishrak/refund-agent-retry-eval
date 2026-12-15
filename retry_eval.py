@@ -1,5 +1,6 @@
 """Replay fictional tool failures. No network calls, money, or model required."""
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 
 
@@ -17,6 +18,9 @@ class Case:
     events: tuple
     expected: tuple
     expected_status: str = "confirmed"
+    # Elapsed time is visible to the client. The actual failure is private to the tool.
+    retry_age: int = 1
+    history_available: bool = True
 
 
 FIRST = Request("A1", "order-7", 3000)
@@ -36,8 +40,16 @@ CASES = (
     Case("changed-order", (FIRST, OTHER), ("ok", "ok"), (FIRST,), "review"),
     Case("two-lost-replies", (FIRST,), ("lost", "lost"), (FIRST,), "review"),
     Case("still-offline", (FIRST,), ("offline", "offline"), (), "review"),
-    Case("expired-key", (FIRST,), ("lost", "expired"), (FIRST,)),
+    Case("expired-key", (FIRST,), ("lost", "ok"), (FIRST,), retry_age=24),
+    Case("expired-offline", (FIRST,), ("offline", "ok"), (FIRST,), retry_age=24),
+    Case("history-down", (FIRST,), ("lost", "ok"), (FIRST,), "review",
+         retry_age=24, history_available=False),
+    Case("history-down-offline", (FIRST,), ("offline", "ok"), (), "review",
+         retry_age=24, history_available=False),
 )
+
+
+RECEIPT_HOURS = 24
 
 
 class RefundTool:
@@ -47,13 +59,20 @@ class RefundTool:
         self.receipts = {}
         self.ledger = []
 
+    def lookup(self, request, available):
+        """A separate history service can confirm a posting after the receipt expires."""
+        if not available:
+            return "review"
+        rows = [r for r in self.ledger if r.approval == request.approval]
+        if not rows:
+            return "absent"
+        return "confirmed" if rows == [request] else "review"
+
     def submit(self, key, request, event):
         if event == "offline":
             return "timeout"
         if event == "declined":
             return "declined"
-        if event == "expired":
-            self.receipts.pop(key, None)
         if key in self.receipts:
             if self.receipts[key] != request:
                 return "review"
@@ -63,13 +82,21 @@ class RefundTool:
         return "timeout" if event == "lost" else "confirmed"
 
 
-def replay(case, stable):
+def replay(case, stable, reconcile=False):
     tool = RefundTool()
     events = iter(case.events)
     trace = []
     for request in case.requests:
         for attempt in range(2):
             key = request.approval if stable else f"call-{len(trace) + 1}"
+            if attempt and case.retry_age >= RECEIPT_HOURS:
+                # The service has lost its cache, but durable postings survive.
+                tool.receipts.clear()
+                if reconcile:
+                    status = tool.lookup(request, case.history_available)
+                    trace.append((key, "history", status, len(tool.ledger)))
+                    if status != "absent":
+                        break
             event = next(events)
             status = tool.submit(key, request, event)
             trace.append((key, event, status, len(tool.ledger)))
@@ -82,8 +109,8 @@ def replay(case, stable):
     return tuple(tool.ledger), status, trace
 
 
-def evaluate(case, stable, show=False):
-    ledger, status, trace = replay(case, stable)
+def evaluate(case, stable, show=False, reconcile=False):
+    ledger, status, trace = replay(case, stable, reconcile)
     correct = ledger == case.expected and status == case.expected_status
     if show:
         for key, event, reply, count in trace:
@@ -97,15 +124,30 @@ def main():
     cases = {case.name: case for case in CASES}
     parser.add_argument("--case", choices=cases)
     name = parser.parse_args().case
-    for label, stable in (("New key per call", False), ("One key per approval", True)):
+    policies = [("New key per call", False, False), ("One key per approval", True, False),
+                ("Check history at expiry", True, True)]
+    for label, stable, reconcile in policies:
         if name:
             case = cases[name]
             print(f"{label} | expected count: {len(case.expected)} | expected status: {case.expected_status}")
-            evaluate(case, stable, show=True)
-        else:
-            failed = [c.name for c in CASES if not evaluate(c, stable)]
-            print(f"{label}: {len(CASES) - len(failed)}/{len(CASES)} passed")
-            print("  Failed:", ", ".join(failed) or "none")
+            evaluate(case, stable, show=True, reconcile=reconcile)
+            continue
+        failed, extra, pending = [], 0, 0
+        for case in CASES:
+            ledger, status, _ = replay(case, stable, reconcile)
+            if ledger != case.expected or status != case.expected_status:
+                failed.append(case.name)
+            # A valid first posting after an outage can still violate the review
+            # rule. Count excess dollars separately from that policy violation.
+            approved = {}
+            for r in case.requests:
+                approved.setdefault(r.approval, r)
+            extra += sum(r.cents*n for r,n in
+                         (Counter(ledger)-Counter(approved.values())).items())
+            pending += status == "review"
+        print(f"{label}: {len(CASES)-len(failed)}/{len(CASES)} passed | "
+              f"excess ${extra/100:.2f} | reviews {pending}")
+        print("  Failed:", ", ".join(failed) or "none")
 
 
 if __name__ == "__main__":
