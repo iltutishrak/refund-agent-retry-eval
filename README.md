@@ -36,3 +36,16 @@ The two extra reviews come from the two history outages. In `history-down-offlin
 A missing record permits another attempt only because this simulator gives an authoritative answer and no earlier request can settle later. With delayed writes, an empty lookup could be stale. I’d keep that case pending until the provider can confirm a terminal outcome. A short receipt window and a long-lived approval are different promises.
 
 The [tests](test_retry_eval.py) cover both sides of expiry, duplicate records, changed requests and unavailable history. The agent uses scripted rules. There are no live transactions or model calls.
+## Systematic timeout grid
+
+Run `python3 grid_eval.py` and `python3 -m unittest -v` with Python 3.9+. The grid independently counts ledger postings and final statuses across 64 equally weighted, synthetic single-approval cases: two first-call timeout modes, four retry outcomes, ages 1, 23, 24 and 25 hours, and history available or unavailable. Each policy starts with a fresh simulator.
+
+| Policy | Extra postings | False confirmations | Declined after a post | Review |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh key | 16 | 8 | 8 | 32 |
+| Approval key | 8 | 4 | 8 | 32 |
+| Approval key + lookup at expiry | 0 | 0 | 4 | 36 |
+
+Extra postings are postings beyond one per approval; a false confirmation is a confirmed status with a ledger count other than one. Declined-after-post and review describe different kinds of unresolved or misleading outcomes. The expiry lookup avoids duplicate postings in this grid, but it increases reviews and still reports decline after a post in four cases. It is not a complete correctness guarantee.
+
+These are enumerated scenarios, not observed production rates or a statistical sample. The lookup assumes an authoritative, complete and timely history; stale or delayed records, concurrent workers, real provider semantics, retries beyond the scripted sequence and customer-facing recovery are not modeled. No real payment service or model is called. The grid regression tests check coverage, invariants and fixed counts; they do not independently validate a real payment system.
